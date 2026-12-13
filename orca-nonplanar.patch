@@ -6626,7 +6626,7 @@ index 2a0bef1d5f..4a3ed7f985 100644
 +    def->tooltip = L("Iron the nonplanar surface a second time with the lines turned by 90 degrees. "
 +                     "The second pass flattens the ridges the first one leaves; ironing takes twice as long.");
 +    def->mode = comAdvanced;
-+    def->set_default_value(new ConfigOptionBool(false));
++    def->set_default_value(new ConfigOptionBool(true));
 +
 +    def = this->add("nonplanar_ironing_tip_diameter", coFloat);
 +    def->label = L("Nonplanar ironing nozzle tip diameter");
