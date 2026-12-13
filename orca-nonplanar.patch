@@ -6017,3 +6017,728 @@ index 3af5ce9d..e39dd8c9 100644
  string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)"
         SoftFever_VERSION_MATCH ${SoftFever_VERSION})
  set(ORCA_VERSION_MAJOR ${CMAKE_MATCH_1})
+diff --git a/src/libslic3r/CMakeLists.txt b/src/libslic3r/CMakeLists.txt
+index fee2d7abd5..07c4420290 100644
+--- a/src/libslic3r/CMakeLists.txt
++++ b/src/libslic3r/CMakeLists.txt
+@@ -410,6 +410,8 @@ set(lisbslic3r_sources
+     NonplanarSchedule.hpp
+     NonplanarSurface.cpp
+     NonplanarSurface.hpp
++    NonplanarIroning.cpp
++    NonplanarTipHeight.hpp
+     PNGReadWrite.cpp
+     PNGReadWrite.hpp
+     Point.cpp
+diff --git a/src/libslic3r/Fill/Fill.cpp b/src/libslic3r/Fill/Fill.cpp
+index 5d7ab221e9..5622a4c402 100644
+--- a/src/libslic3r/Fill/Fill.cpp
++++ b/src/libslic3r/Fill/Fill.cpp
+@@ -1932,7 +1932,10 @@ void Layer::make_ironing()
+ 				if (iron_completely) {
+ 					// Iron everything. This is likely only good for solid transparent objects.
+ 					for (const Surface &surface : ironing_params.layerm->slices.surfaces)
+-						polygons_append(polys, surface.expolygon);
++						// Nonplanar shells are curved: a flat ironing pass at this layer's height
++						// would run through them.  They have their own ironing (nonplanar_ironing).
++						if (! surface.is_nonplanar())
++							polygons_append(polys, surface.expolygon);
+ 				} else {
+ 					for (const Surface &surface : ironing_params.layerm->slices.surfaces)
+ 						if ((surface.surface_type == stTop && (region_config.top_shell_layers > 0 || this->object()->print()->config().spiral_mode)) || (iron_everything && surface.surface_type == stBottom && region_config.bottom_shell_layers > 0))
+diff --git a/src/libslic3r/Layer.hpp b/src/libslic3r/Layer.hpp
+index a669c50621..01efac2a6a 100644
+--- a/src/libslic3r/Layer.hpp
++++ b/src/libslic3r/Layer.hpp
+@@ -252,6 +252,8 @@ public:
+     static int              choose_ironing_extruder(const PrintRegionConfig &cfg,
+                                                     bool spiral_mode,
+                                                     bool is_topmost_layer);
++    // Nonplanar ironing of the visible conformal shell (NonplanarIroning.cpp).
++    void                    make_nonplanar_ironing();
+     void                    make_contour_z(const sla::IndexedMesh &mesh);
+ 
+     void                    export_region_slices_to_svg(const char *path) const;
+diff --git a/src/libslic3r/NonplanarIroning.cpp b/src/libslic3r/NonplanarIroning.cpp
+new file mode 100644
+index 0000000000..d1fe1d7831
+--- /dev/null
++++ b/src/libslic3r/NonplanarIroning.cpp
+@@ -0,0 +1,332 @@
++// Nonplanar ironing: a very low flow pass over the visible conformal shell
++// (distance_to_top == 0) that follows the surface.
++//
++// The flat nozzle tip must never go below the surface.  Centred on a slope its
++// uphill edge would dig in by r * tan(slope) (0.12 mm at 12 deg with the A1 mini
++// tip), so every point of a line is lifted to the highest surface point under
++// the tip disk (NonplanarTipHeight.hpp, exact).  On a slope only the uphill edge
++// touches; the lines run along the surface's contour so that edge keeps a
++// constant contact, and parts steeper than nonplanar_ironing_max_angle are left
++// out.  nonplanar_ironing_slope_press lowers the tip on a slope by a share of
++// the gap under its middle (at most 0.05 mm) so the slopes are pressed too.
++// The ironing area is the top shell inset by the tip radius, so the disk
++// never reaches past the surface (a raised letter, a wall).
++//
++// The paths are conformal (nonplanar_source) and carry their absolute heights;
++// they are added after the projection step and printed with the other ironing
++// of the island, i.e. after the shell they iron.  The deposition planner sees
++// them like any other conformal path.
++
++#include "Layer.hpp"
++#include "ClipperUtils.hpp"
++#include "ExPolygon.hpp"
++#include "ExtrusionEntity.hpp"
++#include "ExtrusionEntityCollection.hpp"
++#include "Fill/FillBase.hpp"
++#include "Flow.hpp"
++#include "NonplanarSurface.hpp"
++#include "NonplanarTipHeight.hpp"
++#include "Polyline.hpp"
++#include "Print.hpp"
++#include "PrintConfig.hpp"
++#include "Surface.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdlib>
++#include <iostream>
++#include <limits>
++#include <map>
++#include <memory>
++#include <mutex>
++#include <unordered_map>
++#include <vector>
++
++namespace Slic3r {
++
++namespace {
++
++// Facets of one surface on a coarse grid, for the disk queries.
++class TipFacetGrid {
++public:
++    explicit TipFacetGrid(const NonplanarSurface &surface)
++    {
++        for (const auto &entry : surface.mesh)
++            add(&entry.second);
++    }
++
++    // Highest surface point under the disk (exact over the facets that reach it).
++    NonplanarTip::Result tip_height(double cx, double cy, double r) const
++    {
++        NonplanarTip::Result res;
++        for (int ix = cell(cx - r); ix <= cell(cx + r); ++ ix)
++            for (int iy = cell(cy - r); iy <= cell(cy + r); ++ iy) {
++                const auto it = m_cells.find(key(ix, iy));
++                if (it == m_cells.end())
++                    continue;
++                for (const NonplanarFacet *f : it->second) {
++                    double z, slope;
++                    if (NonplanarTip::facet_max_in_disk(*f, cx, cy, r, z, slope) && z > res.z) {
++                        res.found = true; res.z = z; res.slope_deg = slope;
++                    }
++                }
++            }
++        return res;
++    }
++
++    // Surface height at a single point (for the verification only).
++    bool height_at(double x, double y, double &z) const
++    {
++        bool found = false;
++        const auto it = m_cells.find(key(cell(x), cell(y)));
++        if (it == m_cells.end())
++            return false;
++        for (const NonplanarFacet *f : it->second) {
++            double zz, slope;
++            if (NonplanarTip::facet_max_in_disk(*f, x, y, 1e-6, zz, slope) && (! found || zz > z)) {
++                z = zz; found = true;
++            }
++        }
++        return found;
++    }
++
++private:
++    void add(const NonplanarFacet *f)
++    {
++        const auto &v = f->vertex;
++        const double xmin = std::min({ double(v[0].x), double(v[1].x), double(v[2].x) });
++        const double xmax = std::max({ double(v[0].x), double(v[1].x), double(v[2].x) });
++        const double ymin = std::min({ double(v[0].y), double(v[1].y), double(v[2].y) });
++        const double ymax = std::max({ double(v[0].y), double(v[1].y), double(v[2].y) });
++        for (int ix = cell(xmin); ix <= cell(xmax); ++ ix)
++            for (int iy = cell(ymin); iy <= cell(ymax); ++ iy)
++                m_cells[key(ix, iy)].push_back(f);
++    }
++    static int cell(double v) { return int(std::floor(v / 2.0)); }
++    static uint64_t key(int x, int y) { return (uint64_t(uint32_t(x)) << 32) | uint32_t(y); }
++    std::unordered_map<uint64_t, std::vector<const NonplanarFacet*>> m_cells;
++};
++
++// Line direction along the surface's contour: perpendicular to the area-weighted
++// mean slope direction of the shallow facets.  Returns false for a (nearly)
++// flat or symmetric surface, where the normal ironing angle is used.
++bool contour_angle(const NonplanarSurface &surface, double &angle)
++{
++    double sx = 0., sy = 0., area = 0.;
++    for (const auto &entry : surface.mesh) {
++        const NonplanarFacet &f = entry.second;
++        const auto &v = f.vertex;
++        const double ux = v[1].x - v[0].x, uy = v[1].y - v[0].y, wx = v[2].x - v[0].x, wy = v[2].y - v[0].y;
++        const double a = 0.5 * std::abs(ux * wy - uy * wx);
++        sx += a * f.normal.x; sy += a * f.normal.y; area += a;
++    }
++    if (area <= 0.)
++        return false;
++    sx /= area; sy /= area;
++    // Mean slope below about 1 degree: no preferred direction.
++    if (std::hypot(sx, sy) < 0.017)
++        return false;
++    angle = std::atan2(sy, sx) + 0.5 * M_PI;
++    return true;
++}
++
++bool ironing_verify() { static const bool v = std::getenv("NONPLANAR_IRONING_VERIFY") != nullptr; return v; }
++
++} // namespace
++
++void Layer::make_nonplanar_ironing()
++{
++    const PrintObjectConfig &object_config = this->object()->config();
++    if (! object_config.use_nonplanar_layers.value || ! object_config.nonplanar_ironing.value)
++        return;
++
++    // Radius of the flat face at the nozzle tip; the collision model keeps its own tip.
++    const double tip_r     = 0.5 * object_config.nonplanar_ironing_tip_diameter.value;
++    const double spacing   = object_config.nonplanar_ironing_spacing.value;
++    const double max_angle = object_config.nonplanar_ironing_max_angle.value;
++    const double z_offset  = object_config.nonplanar_ironing_z_offset.value;
++    // Share of the gap under the middle of the tip (r * tan(slope) on a plane) that is pressed away.
++    // The gap is measured, not taken from the facet slope: it changes smoothly along a line, while
++    // the slope of the facet that holds the tip jumps from facet to facet.
++    const double press     = 0.01 * object_config.nonplanar_ironing_slope_press.value;
++    const double press_max = 0.05;  // mm
++    const double step      = 0.1;   // sampling along a line (mm)
++    const double min_len   = 1.0;   // shorter pieces are dropped (mm)
++
++    // Material of the layers above this one, of every region (nonplanar strips included: they
++    // lie in their home layers, above the material they cover).  Only needed around a visible
++    // shell that is ironed, so it is built there and nowhere else: a union of every layer above
++    // for every layer grew with the square of the layer count (Stanford Bunny, ~590 layers:
++    // half an hour in this union alone).  Clipping to the shell's box keeps the result inside it.
++    auto covered_above_near = [this](const BoundingBox &bbox) {
++        Polygons covered;
++        for (const Layer *l = this->upper_layer; l != nullptr; l = l->upper_layer)
++            for (const LayerRegion *r : l->regions())
++                for (const Surface &s : r->slices.surfaces)
++                    if (get_extents(s.expolygon.contour).overlap(bbox))
++                        polygons_append(covered, ClipperUtils::clip_clipper_polygons_with_subject_bbox(s.expolygon, bbox));
++        if (! covered.empty())
++            covered = union_(covered);
++        return covered;
++    };
++
++    for (LayerRegion *layerm : m_regions) {
++        const NonplanarSurfaces &surfaces = layerm->nonplanar_surfaces();
++        if (surfaces.empty())
++            continue;
++        // Visible shell of each target surface in this (home) layer.
++        std::map<int, ExPolygons> top_by_surface;
++        for (const Surface &s : layerm->slices.surfaces)
++            if (s.surface_type == stTopNonplanar && s.distance_to_top >= 0.f && s.distance_to_top < 1e-4f && s.source_surface_id >= 0)
++                top_by_surface[s.source_surface_id].push_back(s.expolygon);
++        if (top_by_surface.empty())
++            continue;
++        BoundingBox shell_bbox;
++        for (const auto &[surface_id, area] : top_by_surface)
++            for (const ExPolygon &e : area)
++                shell_bbox.merge(get_extents(e));
++        shell_bbox.offset(scale_(1.));
++        const Polygons covered_above = covered_above_near(shell_bbox);
++
++        const PrintRegionConfig &region_config = layerm->region().config();
++        const int    extruder   = region_config.top_surface_filament_id.value;
++        const double nozzle_dmr = nozzle_diameter_for_filament(this->object()->print()->config(), std::max(1, extruder),
++                                                               this->object()->print()->is_BBL_printer());
++        // Same flow model as the planar ironing (Layer::make_ironing).
++        const double height            = object_config.layer_height.value * 0.01 * object_config.nonplanar_ironing_flow.value;
++        const double extrusion_height  = height * spacing / nozzle_dmr;
++        const float  extrusion_width   = Flow::rounded_rectangle_extrusion_width_from_spacing(float(nozzle_dmr), float(extrusion_height));
++        const double flow_mm3_per_mm   = nozzle_dmr * extrusion_height;
++
++        for (auto &[surface_id, area] : top_by_surface) {
++            const NonplanarSurface *surface = nullptr;
++            for (const NonplanarSurface &s : surfaces)
++                if (s.stable_id == surface_id) { surface = &s; break; }
++            if (surface == nullptr)
++                continue;
++            // Keep the whole tip disk on this surface.
++            ExPolygons iron_area = offset_ex(union_ex(area), -float(scale_(tip_r + 0.05)));
++            // A shell that material printed later covers from above (the floor of a pocket
++            // under an inlay) is not seen: ironing it only costs time.
++            if (! iron_area.empty() && ! covered_above.empty())
++                iron_area = opening_ex(diff_ex(iron_area, covered_above), float(scale_(0.1)));
++            // Small areas are not worth a pass.
++            if (const double min_area = object_config.nonplanar_ironing_min_area.value; min_area > 0.)
++                iron_area.erase(std::remove_if(iron_area.begin(), iron_area.end(),
++                    [min_area](const ExPolygon &e) { return e.area() * SCALING_FACTOR * SCALING_FACTOR < min_area; }), iron_area.end());
++            if (iron_area.empty())
++                continue;
++
++            double angle = 0.;
++            if (! contour_angle(*surface, angle))
++                angle = region_config.ironing_angle.value * M_PI / 180.;
++
++            std::unique_ptr<Fill> f(Fill::new_from_type(ipRectilinear));
++            f->set_bounding_box(this->object()->bounding_box());
++            f->layer_id        = this->id();
++            f->z               = this->print_z;
++            f->overlap         = 0;
++            f->spacing         = spacing;
++            f->angle           = float(angle);
++            f->fixed_angle     = true;
++            f->link_max_length = coord_t(scale_(3. * spacing));
++            FillParams fill_params;
++            fill_params.density   = 1.;
++            fill_params.monotonic = true;
++
++            const TipFacetGrid grid(*surface);
++            size_t points = 0, skipped = 0;
++            double min_clearance = std::numeric_limits<double>::max();
++            ExtrusionPaths paths;
++
++            auto flush = [&](Polyline3 &piece) {
++                double len = 0.;
++                for (size_t i = 1; i < piece.points.size(); ++ i)
++                    len += std::hypot(unscale<double>(piece.points[i].x() - piece.points[i - 1].x()), unscale<double>(piece.points[i].y() - piece.points[i - 1].y()));
++                if (piece.points.size() >= 2 && len >= min_len) {
++                    ExtrusionPath path(erIroning, flow_mm3_per_mm, extrusion_width, float(extrusion_height));
++                    path.polyline          = std::move(piece);
++                    path.nonplanar_source  = true;
++                    path.distance_to_top   = 0.f;
++                    path.source_layer_id   = this->id();
++                    path.source_surface_id = surface_id;
++                    path.source_path_id    = next_nonplanar_path_id();
++                    paths.emplace_back(std::move(path));
++                }
++                piece = Polyline3();
++            };
++
++            // Optional second pass across the first one.
++            std::vector<double> pass_angles{ angle };
++            if (object_config.nonplanar_ironing_cross.value)
++                pass_angles.push_back(angle + 0.5 * M_PI);
++            for (const double pass_angle : pass_angles)
++            for (const ExPolygon &expoly : iron_area) {
++                f->angle = float(pass_angle);
++                Surface surface_fill(stTop, expoly);
++                Polylines polylines;
++                try {
++                    polylines = f->fill_surface(&surface_fill, fill_params);
++                } catch (InfillFailedException &) {
++                }
++                for (const Polyline &pl : polylines) {
++                    Polyline3 piece;
++                    for (size_t i = 1; i < pl.points.size(); ++ i) {
++                        const Vec2d a(unscale<double>(pl.points[i - 1].x()), unscale<double>(pl.points[i - 1].y()));
++                        const Vec2d b(unscale<double>(pl.points[i].x()), unscale<double>(pl.points[i].y()));
++                        const double len = (b - a).norm();
++                        const int    n   = std::max(1, int(std::ceil(len / step)));
++                        for (int k = (i == 1 ? 0 : 1); k <= n; ++ k) {
++                            const Vec2d p = a + (b - a) * (double(k) / n);
++                            const NonplanarTip::Result tip = grid.tip_height(p.x(), p.y(), tip_r);
++                            ++ points;
++                            if (! tip.found || tip.slope_deg > max_angle + 1e-6) {
++                                ++ skipped;
++                                flush(piece);
++                                continue;
++                            }
++                            double centre_z, gap = 0.;
++                            if (press > 0. && grid.height_at(p.x(), p.y(), centre_z))
++                                gap = std::max(0., tip.z - centre_z);
++                            const double z = tip.z + z_offset - std::min(press_max, press * gap);
++                            if (ironing_verify()) {
++                                // Independent check: dense samples of the disk.
++                                double highest = -std::numeric_limits<double>::max();
++                                for (int u = -20; u <= 20; ++ u)
++                                    for (int v = -20; v <= 20; ++ v) {
++                                        const double dx = tip_r * u / 20., dy = tip_r * v / 20.;
++                                        if (dx * dx + dy * dy > tip_r * tip_r) continue;
++                                        double hz;
++                                        if (grid.height_at(p.x() + dx, p.y() + dy, hz)) highest = std::max(highest, hz);
++                                    }
++                                if (highest > -1e30)
++                                    min_clearance = std::min(min_clearance, z - highest);
++                            }
++                            piece.points.emplace_back(coord_t(scale_(p.x())), coord_t(scale_(p.y())), coord_t(scale_(z)));
++                        }
++                    }
++                    flush(piece);
++                }
++            }
++
++            if (ironing_verify()) {
++                static std::mutex log_mutex;
++                std::lock_guard<std::mutex> lock(log_mutex);
++                std::cerr << "[IRON] layer " << this->id() << " z " << this->print_z << " surface " << surface_id
++                          << " passes " << pass_angles.size() << " paths " << paths.size() << " points " << points << " skipped " << skipped
++                          << " min_clearance " << (min_clearance < 1e30 ? min_clearance : 0.) << std::endl;
++            }
++            if (! paths.empty()) {
++                ExtrusionEntityCollection *eec = new ExtrusionEntityCollection();
++                // Monotonic like the planar ironing; the lines are already ordered.
++                eec->no_sort = true;
++                for (ExtrusionPath &path : paths)
++                    eec->entities.push_back(new ExtrusionPath(std::move(path)));
++                layerm->fills.entities.push_back(eec);
++            }
++        }
++    }
++}
++
++} // namespace Slic3r
+diff --git a/src/libslic3r/NonplanarTipHeight.hpp b/src/libslic3r/NonplanarTipHeight.hpp
+new file mode 100644
+index 0000000000..1058d0bbda
+--- /dev/null
++++ b/src/libslic3r/NonplanarTipHeight.hpp
+@@ -0,0 +1,134 @@
++// Nonplanar ironing: height of the flat nozzle tip so that no part of the tip
++// disk goes below the surface ("drop cutter" with a flat end mill).
++//
++// Header-only and independent of the rest of libslic3r.  `Facet` must provide
++// `vertex[3]` with float members x, y, z, as Slic3r::NonplanarFacet does.
++// NonplanarIroning.cpp calls it with the facets of one NonplanarSurface that
++// lie under the tip disk.
++#pragma once
++
++#include <algorithm>
++#include <cmath>
++#include <limits>
++
++namespace Slic3r {
++namespace NonplanarTip {
++
++struct Result {
++    bool   found     = false;
++    double z         = -std::numeric_limits<double>::max(); // highest surface point under the disk
++    double slope_deg = 0.;                                    // slope of the facet that gave it
++};
++
++namespace detail {
++
++struct P2 { double x, y; };
++
++// Plane of a triangle: z = a*x + b*y + c.  False for (near) vertical facets,
++// which have no height over an area; their top edge is shared with a
++// neighbour that does.
++template<class Facet>
++inline bool plane_of(const Facet &f, double &a, double &b, double &c)
++{
++    const double x0 = f.vertex[0].x, y0 = f.vertex[0].y, z0 = f.vertex[0].z;
++    const double x1 = f.vertex[1].x, y1 = f.vertex[1].y, z1 = f.vertex[1].z;
++    const double x2 = f.vertex[2].x, y2 = f.vertex[2].y, z2 = f.vertex[2].z;
++    const double ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
++    const double vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
++    const double nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
++    const double len = std::sqrt(nx * nx + ny * ny + nz * nz);
++    if (len <= 0. || std::abs(nz) < 1e-6 * len)
++        return false;
++    a = -nx / nz; b = -ny / nz; c = z0 - a * x0 - b * y0;
++    return true;
++}
++
++inline bool inside_triangle(const P2 t[3], double x, double y, double eps)
++{
++    auto cross = [](const P2 &p, const P2 &q, double x, double y) {
++        return (q.x - p.x) * (y - p.y) - (q.y - p.y) * (x - p.x);
++    };
++    const double d0 = cross(t[0], t[1], x, y), d1 = cross(t[1], t[2], x, y), d2 = cross(t[2], t[0], x, y);
++    const bool neg = d0 < -eps || d1 < -eps || d2 < -eps;
++    const bool pos = d0 >  eps || d1 >  eps || d2 >  eps;
++    return !(neg && pos);
++}
++
++} // namespace detail
++
++// Highest point of one facet within the disk (cx, cy, r).  Exact: a plane's
++// maximum over the convex set triangle ∩ disk lies at one of its extreme
++// points -- a triangle vertex inside the disk, an edge/circle crossing, or the
++// circle point in the plane's uphill direction when that point is inside the
++// triangle.
++template<class Facet>
++inline bool facet_max_in_disk(const Facet &f, double cx, double cy, double r, double &zmax, double &slope_deg)
++{
++    using namespace detail;
++    double a, b, c;
++    if (!plane_of(f, a, b, c))
++        return false;
++    const P2 t[3] = { { f.vertex[0].x, f.vertex[0].y }, { f.vertex[1].x, f.vertex[1].y }, { f.vertex[2].x, f.vertex[2].y } };
++    const double r2 = r * r;
++    bool   any  = false;
++    double best = -std::numeric_limits<double>::max();
++    auto take = [&](double x, double y) { best = std::max(best, a * x + b * y + c); any = true; };
++
++    for (const P2 &v : t)
++        if ((v.x - cx) * (v.x - cx) + (v.y - cy) * (v.y - cy) <= r2)
++            take(v.x, v.y);
++    for (int i = 0; i < 3; ++i) {
++        const P2 &p = t[i], &q = t[(i + 1) % 3];
++        const double dx = q.x - p.x, dy = q.y - p.y;
++        const double A = dx * dx + dy * dy;
++        if (A <= 0.)
++            continue;
++        const double B = 2. * (dx * (p.x - cx) + dy * (p.y - cy));
++        const double C = (p.x - cx) * (p.x - cx) + (p.y - cy) * (p.y - cy) - r2;
++        const double disc = B * B - 4. * A * C;
++        if (disc < 0.)
++            continue;
++        const double s = std::sqrt(disc);
++        for (double u : { (-B - s) / (2. * A), (-B + s) / (2. * A) })
++            if (u >= 0. && u <= 1.)
++                take(p.x + u * dx, p.y + u * dy);
++    }
++    const double g = std::sqrt(a * a + b * b);
++    const double ux = g > 1e-12 ? a / g : 0., uy = g > 1e-12 ? b / g : 0.;
++    if (inside_triangle(t, cx + r * ux, cy + r * uy, 1e-12))
++        take(cx + r * ux, cy + r * uy);
++    // Disk entirely inside the triangle and the plane flat: the centre.
++    if (!any && inside_triangle(t, cx, cy, 1e-12))
++        take(cx, cy);
++    if (!any)
++        return false;
++    zmax      = best;
++    slope_deg = std::atan(g) * 180. / M_PI;
++    return true;
++}
++
++// Tip height over the disk (cx, cy, tip_radius) for the given facets.  Facets
++// whose XY bounding box misses the disk are skipped cheaply, so the caller may
++// pass the candidate list of a coarse grid.  The result is the surface height
++// the tip may touch; the caller adds the press offset (<= 0 presses down).
++template<class FacetRange>
++inline Result tip_height(const FacetRange &facets, double cx, double cy, double tip_radius)
++{
++    Result res;
++    for (const auto &f : facets) {
++        const double xmin = std::min({ double(f.vertex[0].x), double(f.vertex[1].x), double(f.vertex[2].x) });
++        const double xmax = std::max({ double(f.vertex[0].x), double(f.vertex[1].x), double(f.vertex[2].x) });
++        const double ymin = std::min({ double(f.vertex[0].y), double(f.vertex[1].y), double(f.vertex[2].y) });
++        const double ymax = std::max({ double(f.vertex[0].y), double(f.vertex[1].y), double(f.vertex[2].y) });
++        if (xmax < cx - tip_radius || xmin > cx + tip_radius || ymax < cy - tip_radius || ymin > cy + tip_radius)
++            continue;
++        double z, slope;
++        if (facet_max_in_disk(f, cx, cy, tip_radius, z, slope) && z > res.z) {
++            res.found = true; res.z = z; res.slope_deg = slope;
++        }
++    }
++    return res;
++}
++
++} // namespace NonplanarTip
++} // namespace Slic3r
+diff --git a/src/libslic3r/Preset.cpp b/src/libslic3r/Preset.cpp
+index 32593d2ce7..afcbdf3fe5 100644
+--- a/src/libslic3r/Preset.cpp
++++ b/src/libslic3r/Preset.cpp
+@@ -1515,6 +1515,7 @@ static std::vector<std::string> s_Preset_print_options{
+     "imex_head_filament_map",
+     // Nonplanar top shells
+     "use_nonplanar_layers", "nonplanar_layers_angle", "nonplanar_layers_height",
++    "nonplanar_ironing", "nonplanar_ironing_flow", "nonplanar_ironing_spacing", "nonplanar_ironing_max_angle", "nonplanar_ironing_z_offset", "nonplanar_ironing_slope_press", "nonplanar_ironing_cross", "nonplanar_ironing_tip_diameter", "nonplanar_ironing_min_area",
+     "set_nonplanar_top_surface_flow_ratio", "nonplanar_top_surface_flow_ratio",
+     "set_nonplanar_top_surface_direction", "nonplanar_top_surface_direction",
+     // Z Anti-Aliasing (ZAA)
+diff --git a/src/libslic3r/PrintConfig.cpp b/src/libslic3r/PrintConfig.cpp
+index 2a0bef1d5f..4a3ed7f985 100644
+--- a/src/libslic3r/PrintConfig.cpp
++++ b/src/libslic3r/PrintConfig.cpp
+@@ -5301,6 +5301,98 @@ void PrintConfigDef::init_fff_params()
+     // Bambu Lab A1 mini: 5 mm height span.
+     def->set_default_value(new ConfigOptionFloat(5.0));
+ 
++    // Nonplanar ironing: the flat nozzle tip is placed on the highest surface point
++    // under it, so on a slope only its uphill edge touches and nothing is gouged.
++    def = this->add("nonplanar_ironing", coBool);
++    def->label = L("Nonplanar ironing (experimental)");
++    def->category = L("Quality");
++    def->tooltip = L("Iron the visible nonplanar top shell along the surface with a very low flow. "
++                     "The nozzle tip never goes below the surface: on a slope only its uphill edge touches.");
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionBool(false));
++
++    def = this->add("nonplanar_ironing_flow", coPercent);
++    def->label = L("Nonplanar ironing flow");
++    def->category = L("Quality");
++    def->tooltip = L("The amount of material to extrude during nonplanar ironing, relative to the flow of the normal layer height.");
++    def->sidetext = "%";
++    def->ratio_over = "layer_height";
++    def->min = 0;
++    def->max = 15;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionPercent(4));
++
++    def = this->add("nonplanar_ironing_spacing", coFloat);
++    def->label = L("Nonplanar ironing line spacing");
++    def->category = L("Quality");
++    def->tooltip = L("The distance between the lines of nonplanar ironing.");
++    def->sidetext = L("mm");
++    def->min = 0.05;
++    def->max = 0.3;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionFloat(0.1));
++
++    def = this->add("nonplanar_ironing_max_angle", coFloat);
++    def->label = L("Nonplanar ironing maximum angle");
++    def->category = L("Quality");
++    def->tooltip = L("Surface parts steeper than this are not ironed: there only a thin edge of the nozzle tip would touch.");
++    def->sidetext = u8"°";	// degrees, don't need translation
++    def->min = 0;
++    def->max = 12;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionFloat(8.0));
++
++    def = this->add("nonplanar_ironing_z_offset", coFloat);
++    def->label = L("Nonplanar ironing height offset");
++    def->category = L("Quality");
++    def->tooltip = L("Height of the nozzle tip above the highest surface point under it. Negative values press into the surface.");
++    def->sidetext = L("mm");
++    def->min = -0.03;
++    def->max = 0.05;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionFloat(0.02));
++
++    def = this->add("nonplanar_ironing_slope_press", coPercent);
++    def->label = L("Nonplanar ironing slope press");
++    def->category = L("Quality");
++    def->tooltip = L("On a slope the flat nozzle tip only touches with its uphill edge and its middle stays above the surface. "
++                     "This lowers the tip by this share of that gap so the slopes are ironed too; flat parts are not changed. "
++                     "The press is never more than 0.05 mm.");
++    def->sidetext = "%";
++    def->min = 0;
++    def->max = 100;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionPercent(0));
++
++    def = this->add("nonplanar_ironing_cross", coBool);
++    def->label = L("Nonplanar ironing cross pass");
++    def->category = L("Quality");
++    def->tooltip = L("Iron the nonplanar surface a second time with the lines turned by 90 degrees. "
++                     "The second pass flattens the ridges the first one leaves; ironing takes twice as long.");
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionBool(false));
++
++    def = this->add("nonplanar_ironing_tip_diameter", coFloat);
++    def->label = L("Nonplanar ironing nozzle tip diameter");
++    def->category = L("Quality");
++    def->tooltip = L("Outer diameter of the flat face at the tip of the nozzle, the part that touches the surface "
++                     "while ironing. It differs between printers and nozzles: measure it with a caliper. "
++                     "Too small a value lets the tip dig into slopes; too large a value irons the slopes less.");
++    def->sidetext = L("mm");
++    def->min = 0.4;
++    def->max = 4.;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionFloat(1.1));
++
++    def = this->add("nonplanar_ironing_min_area", coFloat);
++    def->label = L("Nonplanar ironing minimum area");
++    def->category = L("Quality");
++    def->tooltip = L("Ironing areas smaller than this are not ironed: the time it takes is not worth the gain. 0 irons every area.");
++    def->sidetext = L("mm²");
++    def->min = 0;
++    def->mode = comAdvanced;
++    def->set_default_value(new ConfigOptionFloat(2.));
++
+     def = this->add("set_nonplanar_top_surface_flow_ratio", coBool);
+     def->label = L("Set nonplanar top surface flow ratio");
+     def->category = L("Quality");
+diff --git a/src/libslic3r/PrintConfig.hpp b/src/libslic3r/PrintConfig.hpp
+index 37d440b0a7..4bb3617b4b 100644
+--- a/src/libslic3r/PrintConfig.hpp
++++ b/src/libslic3r/PrintConfig.hpp
+@@ -1372,6 +1372,15 @@ PRINT_CONFIG_CLASS_DEFINE(
+     ((ConfigOptionBool,                use_nonplanar_layers))
+     ((ConfigOptionFloat,               nonplanar_layers_angle))
+     ((ConfigOptionFloat,               nonplanar_layers_height))
++    ((ConfigOptionBool,                nonplanar_ironing))
++    ((ConfigOptionPercent,             nonplanar_ironing_flow))
++    ((ConfigOptionFloat,               nonplanar_ironing_spacing))
++    ((ConfigOptionFloat,               nonplanar_ironing_max_angle))
++    ((ConfigOptionFloat,               nonplanar_ironing_z_offset))
++    ((ConfigOptionPercent,             nonplanar_ironing_slope_press))
++    ((ConfigOptionBool,                nonplanar_ironing_cross))
++    ((ConfigOptionFloat,               nonplanar_ironing_tip_diameter))
++    ((ConfigOptionFloat,               nonplanar_ironing_min_area))
+     ((ConfigOptionBool,                set_nonplanar_top_surface_flow_ratio))
+     ((ConfigOptionFloat,               nonplanar_top_surface_flow_ratio))
+     ((ConfigOptionBool,                set_nonplanar_top_surface_direction))
+diff --git a/src/libslic3r/PrintObject.cpp b/src/libslic3r/PrintObject.cpp
+index 04b64da50f..d41ec7ed98 100644
+--- a/src/libslic3r/PrintObject.cpp
++++ b/src/libslic3r/PrintObject.cpp
+@@ -857,6 +857,7 @@ void PrintObject::ironing()
+                 for (size_t layer_idx = range.begin(); layer_idx < range.end(); ++ layer_idx) {
+                     m_print->throw_if_canceled();
+                     m_layers[layer_idx]->make_ironing();
++                    m_layers[layer_idx]->make_nonplanar_ironing();
+                 }
+             }
+         );
+@@ -1769,7 +1770,17 @@ bool PrintObject::invalidate_state_by_config_options(
+             || opt_key == "lateral_lattice_angle_2"
+             || opt_key == "infill_overhang_angle"
+             || opt_key == "set_nonplanar_top_surface_direction"
+-            || opt_key == "nonplanar_top_surface_direction") {
++            || opt_key == "nonplanar_top_surface_direction"
++            // Ironing paths are appended to the fills, so they are regenerated with them.
++            || opt_key == "nonplanar_ironing"
++            || opt_key == "nonplanar_ironing_flow"
++            || opt_key == "nonplanar_ironing_spacing"
++            || opt_key == "nonplanar_ironing_max_angle"
++            || opt_key == "nonplanar_ironing_z_offset"
++            || opt_key == "nonplanar_ironing_slope_press"
++            || opt_key == "nonplanar_ironing_cross"
++            || opt_key == "nonplanar_ironing_tip_diameter"
++            || opt_key == "nonplanar_ironing_min_area") {
+             steps.emplace_back(posInfill);
+         } else if (opt_key == "sparse_infill_pattern"
+                    || opt_key == "adaptive_infill_mode"
+diff --git a/src/slic3r/GUI/ConfigManipulation.cpp b/src/slic3r/GUI/ConfigManipulation.cpp
+index 49b26f53ad..c605641d6b 100644
+--- a/src/slic3r/GUI/ConfigManipulation.cpp
++++ b/src/slic3r/GUI/ConfigManipulation.cpp
+@@ -1370,6 +1370,14 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
+ 
+     std::string printer_type = wxGetApp().preset_bundle->printers.get_edited_preset().get_printer_type(wxGetApp().preset_bundle);
+     toggle_line("enable_wrapping_detection", DevPrinterConfigUtil::support_wrapping_detection(printer_type), -1, _L("The selected printer does not support wrapping detection."));
++
++    // Nonplanar: the nonplanar ironing works on nonplanar top shells, so it is only
++    // meaningful while nonplanar layers are enabled.
++    const bool nonplanar_on = config->has("use_nonplanar_layers") && config->opt_bool("use_nonplanar_layers");
++    toggle_line("nonplanar_ironing", nonplanar_on);
++    const bool nonplanar_ironing_on = nonplanar_on && config->has("nonplanar_ironing") && config->opt_bool("nonplanar_ironing");
++    for (const char *key : { "nonplanar_ironing_flow", "nonplanar_ironing_spacing", "nonplanar_ironing_max_angle", "nonplanar_ironing_z_offset", "nonplanar_ironing_slope_press", "nonplanar_ironing_cross", "nonplanar_ironing_tip_diameter", "nonplanar_ironing_min_area" })
++        toggle_line(key, nonplanar_ironing_on);
+ }
+ 
+ void ConfigManipulation::update_print_sla_config(DynamicPrintConfig* config, const bool is_global_config/* = false*/)
+diff --git a/src/slic3r/GUI/Tab.cpp b/src/slic3r/GUI/Tab.cpp
+index fda8b34f4a..f9af8ddca1 100644
+--- a/src/slic3r/GUI/Tab.cpp
++++ b/src/slic3r/GUI/Tab.cpp
+@@ -3113,6 +3113,15 @@ void TabPrint::build()
+         optgroup->append_single_option_line("use_nonplanar_layers");
+         optgroup->append_single_option_line("nonplanar_layers_angle");
+         optgroup->append_single_option_line("nonplanar_layers_height");
++        optgroup->append_single_option_line("nonplanar_ironing");
++        optgroup->append_single_option_line("nonplanar_ironing_flow");
++        optgroup->append_single_option_line("nonplanar_ironing_spacing");
++        optgroup->append_single_option_line("nonplanar_ironing_max_angle");
++        optgroup->append_single_option_line("nonplanar_ironing_z_offset");
++        optgroup->append_single_option_line("nonplanar_ironing_slope_press");
++        optgroup->append_single_option_line("nonplanar_ironing_cross");
++        optgroup->append_single_option_line("nonplanar_ironing_tip_diameter");
++        optgroup->append_single_option_line("nonplanar_ironing_min_area");
+         optgroup->append_single_option_line("set_nonplanar_top_surface_direction");
+         optgroup->append_single_option_line("nonplanar_top_surface_direction");
+         optgroup->append_single_option_line("set_nonplanar_top_surface_flow_ratio");
