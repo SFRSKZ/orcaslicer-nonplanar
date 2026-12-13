@@ -6558,12 +6558,12 @@ index 2a0bef1d5f..4a3ed7f985 100644
      def->set_default_value(new ConfigOptionFloat(5.0));
  
 +    // Nonplanar ironing: the flat nozzle tip is placed on the highest surface point
-+    // under it, so on a slope only its uphill edge touches and nothing is gouged.
++    // under it, so without slope press only the uphill edge touches on a slope.
 +    def = this->add("nonplanar_ironing", coBool);
 +    def->label = L("Nonplanar ironing (experimental)");
 +    def->category = L("Quality");
 +    def->tooltip = L("Iron the visible nonplanar top shell along the surface with a very low flow. "
-+                     "The nozzle tip never goes below the surface: on a slope only its uphill edge touches.");
++                     "On a slope the uphill edge touches first; see slope press.");
 +    def->mode = comAdvanced;
 +    def->set_default_value(new ConfigOptionBool(false));
 +
@@ -6576,7 +6576,7 @@ index 2a0bef1d5f..4a3ed7f985 100644
 +    def->min = 0;
 +    def->max = 15;
 +    def->mode = comAdvanced;
-+    def->set_default_value(new ConfigOptionPercent(4));
++    def->set_default_value(new ConfigOptionPercent(8));
 +
 +    def = this->add("nonplanar_ironing_spacing", coFloat);
 +    def->label = L("Nonplanar ironing line spacing");
@@ -6596,7 +6596,7 @@ index 2a0bef1d5f..4a3ed7f985 100644
 +    def->min = 0;
 +    def->max = 12;
 +    def->mode = comAdvanced;
-+    def->set_default_value(new ConfigOptionFloat(8.0));
++    def->set_default_value(new ConfigOptionFloat(12.0));
 +
 +    def = this->add("nonplanar_ironing_z_offset", coFloat);
 +    def->label = L("Nonplanar ironing height offset");
@@ -6606,7 +6606,7 @@ index 2a0bef1d5f..4a3ed7f985 100644
 +    def->min = -0.03;
 +    def->max = 0.05;
 +    def->mode = comAdvanced;
-+    def->set_default_value(new ConfigOptionFloat(0.02));
++    def->set_default_value(new ConfigOptionFloat(0.));
 +
 +    def = this->add("nonplanar_ironing_slope_press", coPercent);
 +    def->label = L("Nonplanar ironing slope press");
@@ -6618,7 +6618,7 @@ index 2a0bef1d5f..4a3ed7f985 100644
 +    def->min = 0;
 +    def->max = 100;
 +    def->mode = comAdvanced;
-+    def->set_default_value(new ConfigOptionPercent(0));
++    def->set_default_value(new ConfigOptionPercent(50));
 +
 +    def = this->add("nonplanar_ironing_cross", coBool);
 +    def->label = L("Nonplanar ironing cross pass");
